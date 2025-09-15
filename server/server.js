@@ -13,133 +13,109 @@ dotenv.config();
 const app = express();
 const port = process.env.PORT || 3000;
 
-// Middleware
 app.use(cors());
 app.use(express.json());
 
-// Konfigurasi koneksi database dari file .env
-const dbConfig = {
-    host: process.env.DB_HOST,
-    user: process.env.DB_USER,
-    password: process.env.DB_PASSWORD,
-    database: process.env.DB_NAME,
-    waitForConnections: true,
-    connectionLimit: 10,
-    queueLimit: 0
-};
+const dbConfig = { /* ... (Konfigurasi database Anda tetap sama) ... */ };
 const pool = mysql.createPool(dbConfig);
 
-
 // =================================================================
-// MEMORI SESI & KALIMAT BASA-BASI
+// INISIALISASI MODEL AI & DATA STORE
 // =================================================================
+let qaDataStore = [];
+let modelPipeline = null; // Variabel untuk menyimpan model AI yang sudah dimuat
 
-// Untuk menyimpan konteks percakapan (topik aktif)
-const chatSessions = {};
+const openingPhrases = ["Tentu, ini informasinya ya:", "Baik, akan saya jelaskan:", "Oke, mengenai hal tersebut:"];
+const closingPhrases = ["Semoga ini membantu ya.", "Apakah ada lagi yang bisa saya bantu?", "Senang bisa membantu!"];
+function getRandomElement(arr) { return arr[Math.floor(Math.random() * arr.length)]; }
 
-// Kumpulan kalimat pembuka untuk basa-basi
-const openingPhrases = [
-    "Tentu, ini informasinya ya:",
-    "Baik, akan saya jelaskan mengenai pertanyaan Anda:",
-    "Oke, mengenai hal tersebut, berikut adalah detailnya:",
-    "Tentu saja! Berikut adalah jawaban yang saya temukan:",
-    "Siap! Ini dia informasinya:"
-];
-
-// Kumpulan kalimat penutup untuk basa-basi
-const closingPhrases = [
-    "Semoga ini membantu ya.",
-    "Apakah ada lagi yang bisa saya bantu?",
-    "Jika ada pertanyaan lain, jangan ragu untuk bertanya lagi ya.",
-    "Semoga informasinya bermanfaat.",
-    "Senang bisa membantu!"
-];
-
-// Fungsi untuk memilih elemen acak dari sebuah array
-function getRandomElement(arr) {
-    return arr[Math.floor(Math.random() * arr.length)];
+// Fungsi untuk menghitung kemiripan antara dua vector
+function cosineSimilarity(vecA, vecB) {
+    let dotProduct = 0;
+    let normA = 0;
+    let normB = 0;
+    for (let i = 0; i < vecA.length; i++) {
+        dotProduct += vecA[i] * vecB[i];
+        normA += vecA[i] * vecA[i];
+        normB += vecB[i] * vecB[i];
+    }
+    return dotProduct / (Math.sqrt(normA) * Math.sqrt(normB));
 }
 
+// Fungsi untuk memuat model AI dan data dari database
+async function initializeAIandData() {
+    try {
+        console.log("1. Mengimpor library @xenova/transformers...");
+        const { pipeline } = await import('@xenova/transformers');
+        
+        console.log("2. Memuat model AI (feature-extraction)... Harap tunggu, ini mungkin butuh beberapa menit saat pertama kali.");
+        modelPipeline = await pipeline('feature-extraction', 'Xenova/all-MiniLM-L6-v2');
+        console.log("✅ Model AI berhasil dimuat.");
+
+        console.log("3. Memuat data Q&A dari database...");
+        const [rows] = await pool.query('SELECT question, answer, tags, category FROM qa_data');
+        
+        console.log("4. Menghasilkan embedding untuk setiap pertanyaan di database...");
+        for (const item of rows) {
+            const embedding = await modelPipeline(item.question, { pooling: 'mean', normalize: true });
+            qaDataStore.push({ ...item, embedding: Array.from(embedding.data) });
+        }
+        console.log(`✅ Berhasil memuat dan memproses ${qaDataStore.length} data Q&A.`);
+
+    } catch (error) {
+        console.error("❌ Gagal saat inisialisasi:", error);
+        process.exit(1);
+    }
+}
 
 // =================================================================
-// API ENDPOINT UTAMA CHATBOT
+// API ENDPOINT UTAMA (DENGAN PENCARIAN SEMANTIK)
 // =================================================================
 app.post('/api/ask', async (req, res) => {
-    const { question, sessionId } = req.body;
-
-    if (!question || !sessionId) {
-        return res.status(400).json({ error: 'Pertanyaan atau ID Sesi tidak valid.' });
+    const { question } = req.body;
+    if (!question) {
+        return res.status(400).json({ error: 'Pertanyaan tidak valid.' });
+    }
+    if (!modelPipeline) {
+        return res.status(503).json({ error: 'Model AI belum siap, silakan coba lagi sesaat.' });
     }
 
     try {
-        let conversationTopic = chatSessions[sessionId] ? chatSessions[sessionId].active_topic : null;
-        let modifiedQuestion = question;
+        // 1. Ubah pertanyaan pengguna menjadi vector embedding
+        const questionEmbedding = await modelPipeline(question, { pooling: 'mean', normalize: true });
+        const questionVector = Array.from(questionEmbedding.data);
 
-        // Logika Kontekstual: Menggabungkan pertanyaan lanjutan dengan topik aktif
-        const followUpKeywords = ['biaya', 'syarat', 'akreditasi', 'lokasi', 'prospek', 'dosen'];
-        if (conversationTopic && followUpKeywords.some(keyword => question.toLowerCase().includes(keyword))) {
-            modifiedQuestion = `${question} ${conversationTopic}`;
-            console.log(`INFO: Pertanyaan dimodifikasi oleh konteks -> "${modifiedQuestion}"`);
-        }
-        
-        const normalizedText = modifiedQuestion.toLowerCase().replace(/[^\w\s]/gi, '');
-        const keywords = normalizedText.split(/\s+/).filter(word => word.length > 2);
-
-        if (keywords.length === 0) {
-            return res.json({ answer: 'Silakan ajukan pertanyaan yang lebih spesifik.' });
-        }
-
-        const whereClauses = keywords.map(() => `(question LIKE ? OR tags LIKE ?)`).join(' OR ');
-        const queryParams = keywords.flatMap(keyword => [`%${keyword}%`, `%${keyword}%`]);
-        const orderByClauses = keywords.map(keyword => `(CASE WHEN question LIKE ${pool.escape(`%${keyword}%`)} OR tags LIKE ${pool.escape(`%${keyword}%`)} THEN 1 ELSE 0 END)`).join(' + ');
-
-        const sqlQuery = `
-            SELECT answer, topic_context, (${orderByClauses}) AS relevance_score
-            FROM qa_data
-            WHERE ${whereClauses}
-            ORDER BY relevance_score DESC
-            LIMIT 1;
-        `;
-        
-        const [rows] = await pool.query(sqlQuery, queryParams);
-
-        if (rows.length > 0 && rows[0].relevance_score > 0) {
-            const dbAnswer = rows[0].answer;
-            const topic = rows[0].topic_context;
-
-            if (topic) {
-                chatSessions[sessionId] = { active_topic: topic };
-                console.log(`INFO: Konteks untuk sesi ${sessionId} diatur -> "${topic}"`);
+        // 2. Cari kemiripan dengan semua data di database
+        let bestMatch = { score: -1, data: null };
+        for (const item of qaDataStore) {
+            const score = cosineSimilarity(questionVector, item.embedding);
+            if (score > bestMatch.score) {
+                bestMatch = { score: score, data: item };
             }
-            
-            // --- Logika Basa-Basi Diterapkan di Sini ---
-            const randomOpening = getRandomElement(openingPhrases);
-            const randomClosing = getRandomElement(closingPhrases);
-            
-            // Gabungkan kalimat basa-basi dengan jawaban dari database
-            const finalAnswer = `${randomOpening}\n\n${dbAnswer}\n\n${randomClosing}`;
-            
+        }
+
+        // 3. Berikan jawaban jika skor kemiripan cukup tinggi
+        const SCORE_THRESHOLD = 0.7; // Angka threshold bisa disesuaikan (0.0 - 1.0)
+        if (bestMatch.score > SCORE_THRESHOLD) {
+            const dbAnswer = bestMatch.data.answer;
+            const finalAnswer = `${getRandomElement(openingPhrases)}\n\n${dbAnswer}\n\n${getRandomElement(closingPhrases)}`;
             res.json({ answer: finalAnswer });
-
         } else {
-            // Logika "Belajar": Simpan pertanyaan yang tidak terjawab ke database
-            const logSql = 'INSERT INTO unanswered_questions (question, session_id) VALUES (?, ?)';
-            await pool.query(logSql, [question, sessionId]);
-            console.log(`LOG: Pertanyaan tak terjawab dicatat -> "${question}"`);
-
-            res.json({ answer: 'Maaf, saya belum mengerti pertanyaan Anda. Tim kami akan meninjau pertanyaan ini agar saya bisa lebih pintar.' });
+            console.log(`LOG: Pertanyaan tak terjawab (skor rendah ${bestMatch.score.toFixed(2)}) -> "${question}"`);
+            res.json({ answer: 'Maaf, saya belum begitu mengerti pertanyaan Anda. Bisa coba dengan kalimat lain yang lebih spesifik?' });
         }
 
     } catch (error) {
-        console.error('ERROR: Terjadi kesalahan pada server:', error);
+        console.error('ERROR:', error);
         res.status(500).json({ error: 'Terjadi kesalahan pada server.' });
     }
 });
 
-
 // =================================================================
 // MENJALANKAN SERVER
 // =================================================================
-app.listen(port, () => {
-    console.log(`🚀 Server berjalan di http://localhost:${port}`);
+app.listen(port, async () => {
+    // Lakukan inisialisasi AI dan data SEBELUM server siap
+    await initializeAIandData();
+    console.log(`🚀 Server berjalan di http://localhost:${port} dan siap menerima pertanyaan.`);
 });

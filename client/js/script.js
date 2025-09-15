@@ -2,42 +2,65 @@
     const chatBox = document.getElementById('chat-box');
     const userInput = document.getElementById('user-input');
     const sendBtn = document.getElementById('send-btn');
-    const suggestionChipsContainer = document.getElementById('suggestion-chips');
+    const sessionId = 'session_' + Date.now();
 
-    // Membuat ID Sesi unik saat chatbot dimuat
-    const sessionId = 'session_' + Date.now() + Math.random().toString(36).substr(2, 9);
+    function appendMessage(text, sender) { /* ... (Fungsi ini tetap sama) ... */ }
 
-    function appendMessage(text, sender) {
-        // ... (fungsi ini tidak berubah)
-    }
+    // FUNGSI BARU untuk menampilkan tombol pilihan
+    function appendSuggestions(suggestions) {
+        const suggestionContainer = document.createElement('div');
+        suggestionContainer.classList.add('suggestion-container');
 
-    async function getBotResponse(userText) {
-        try {
-            const response = await fetch('http://localhost:3000/api/ask', {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                },
-                // Kirim pertanyaan DAN sessionId ke server
-                body: JSON.stringify({ 
-                    question: userText,
-                    sessionId: sessionId 
-                }),
+        suggestions.forEach(suggestionText => {
+            const button = document.createElement('button');
+            button.classList.add('suggestion-btn');
+            button.innerText = suggestionText;
+            button.addEventListener('click', () => {
+                userInput.value = suggestionText;
+                sendMessage();
             });
-
-            if (!response.ok) throw new Error('Network response was not ok');
-            const data = await response.json();
-            return data.answer;
-
-        } catch (error) {
-            console.error('Error fetching bot response:', error);
-            return 'Maaf, ada masalah koneksi ke server. Coba lagi nanti.';
-        }
+            suggestionContainer.appendChild(button);
+        });
+        chatBox.appendChild(suggestionContainer);
+        chatBox.scrollTop = chatBox.scrollHeight;
     }
+
+    async function getBotResponse(userText) { /* ... (Fungsi ini tetap sama) ... */ }
 
     async function sendMessage() {
-        // ... (fungsi ini tidak berubah)
+        const userText = userInput.value.trim();
+        if (userText === "") return;
+        appendMessage(userText, 'user');
+        userInput.value = "";
+        
+        // Hapus saran lama jika ada
+        document.getElementById('suggestion-chips')?.remove();
+        document.querySelectorAll('.suggestion-container').forEach(el => el.remove());
+
+        appendMessage("...", 'bot-typing');
+        const typingIndicator = chatBox.querySelector('.bot-typing');
+        
+        const data = await getBotResponse(userText); // Ganti nama variabel dari botAnswer ke data
+        
+        if (typingIndicator) typingIndicator.remove();
+
+        // --- LOGIKA BARU DI SINI ---
+        // Cek apakah server mengirim jawaban langsung atau pilihan
+        if (data.suggestions) {
+            // Jika ada pilihan, tampilkan pesan pengantar lalu tombolnya
+            appendMessage(data.answer, 'bot');
+            appendSuggestions(data.suggestions);
+        } else {
+            // Jika jawaban langsung, tampilkan seperti biasa
+            appendMessage(data.answer, 'bot');
+        }
     }
     
-    // ... (sisa kode event listener tidak berubah)
+    // Hapus event listener untuk suggestion-chips lama
+    // sendBtn.addEventListener... dan userInput.addEventListener tetap sama
+
+    sendBtn.addEventListener('click', sendMessage);
+    userInput.addEventListener('keyup', (event) => {
+        if (event.key === "Enter") sendMessage();
+    });
 });
